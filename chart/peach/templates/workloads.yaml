@@ -1,0 +1,94 @@
+# 集群里 fleet-peach 这个 SA 只能改这里的对象,ValidatingAdmissionPolicy 还限制了镜像、SA、可引用的 Secret/ConfigMap/卷和特权字段
+# (见 k8s-deploy cluster/helmops/peach.yaml),改 Pod 规格要同步改那边,否则 HelmOp 部署会被拒。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: peach
+  namespace: apps
+  labels: {app: peach}
+spec:
+  replicas: 1
+  revisionHistoryLimit: 3
+  # SQLite + 单个 RWO 卷,不能新旧并存
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: peach}
+  template:
+    metadata:
+      labels: {app: peach}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kubernetes.io/hostname: arm}
+      imagePullSecrets: [{name: ghcr-pull-secret}]
+      # 上游 compose 的 stop_grace_period
+      terminationGracePeriodSeconds: 75
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: peach
+          image: {{ .Values.image }}@{{ required "values.digest 为空" .Values.digest }}
+          env:
+            - {name: TZ, value: Asia/Shanghai}
+          ports: [{name: app, containerPort: 8900}]
+          startupProbe:
+            httpGet: {path: /healthz, port: app}
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /healthz, port: app}
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet: {path: "/healthz?ready=1", port: app}
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 256Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            # 还没有媒体来源,先挂空目录;以后接网盘/SMB 再换
+            - {name: media, mountPath: /media, readOnly: true}
+        # Peach 的配置页只认本机/私网直连、拒绝带转发头的请求,写请求还要校验 Origin。
+        # 入口已有 CF Access + Authentik,这里在 Pod 内去掉转发头、把 https 的本站 Origin 对齐成 Peach 看到的 http,配置见 ConfigMap peach-proxy
+        - name: proxy
+          image: {{ .Values.proxyImage }}
+          ports: [{name: http, containerPort: 8080}]
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 5m, memory: 8Mi}
+            limits: {cpu: 500m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: proxy-conf, mountPath: /etc/nginx/conf.d, readOnly: true}
+            - {name: proxy-tmp, mountPath: /tmp}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: peach-data}
+        - name: media
+          emptyDir: {sizeLimit: 1Mi}
+        - name: proxy-conf
+          configMap: {name: peach-proxy}
+        - name: proxy-tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: peach
+  namespace: apps
+spec:
+  selector: {app: peach}
+  ports: [{name: http, port: 80, targetPort: http}]

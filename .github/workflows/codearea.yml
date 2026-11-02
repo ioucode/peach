@@ -1,0 +1,50 @@
+# codearea 部署(fork 自加,上游工作流在本 fork 里已停用):构建 arm64 镜像推 GHCR(上游只发 amd64),
+# 再把钉了 digest 的 chart 推到 oci://ghcr.io/ioucode/charts/peach,集群里的 HelmOp(k8s-deploy cluster/helmops/peach.yaml)
+# 每分钟轮询取最新 semver 部署。CI 不持有 k8s-deploy 写权限。不传 Sentry DSN,镜像不带上报。
+name: codearea
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        env:
+          # 默认会把构建记录传成 artifact,账户产物额度满会让整个 job 失败
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        id: build
+        with:
+          context: .
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ghcr.io/ioucode/peach:${{ github.sha }}
+            ghcr.io/ioucode/peach:latest
+      - uses: azure/setup-helm@v4
+      - name: 打包 chart 推到 GHCR
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: 1.${{ github.run_number }}.${{ github.run_attempt }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sed -i -E "s#^digest:.*#digest: ${DIGEST}#" chart/peach/values.yaml
+          helm lint chart/peach
+          helm package chart/peach --version "$VERSION" --app-version "${GITHUB_SHA::7}" -d "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "$RUNNER_TEMP/peach-$VERSION.tgz" oci://ghcr.io/ioucode/charts
