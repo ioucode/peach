@@ -54,8 +54,9 @@ spec:
             capabilities: {drop: [ALL]}
           volumeMounts:
             - {name: data, mountPath: /data}
-            # 还没有媒体来源,先挂空目录;以后接网盘/SMB 再换
-            - {name: media, mountPath: /media, readOnly: true}
+            # 媒体来源:/media/onedrive 是 k8s-deploy apps/peach/rclone.yaml 在 arm 宿主上挂的 OneDrive(只读)。
+            # HostToContainer 让 rclone 后挂上/重挂的内容也能传进来;VAP 只允许这个卷只读、不许 Bidirectional。
+            - {name: onedrive, mountPath: /media, readOnly: true, mountPropagation: HostToContainer}
         # Peach 的配置页只认本机/私网直连、拒绝带转发头的请求,写请求还要校验 Origin。
         # 入口已有 CF Access + Authentik,这里在 Pod 内去掉转发头、把 https 的本站 Origin 对齐成 Peach 看到的 http,配置见 ConfigMap peach-proxy
         - name: proxy
@@ -77,8 +78,8 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim: {claimName: peach-data}
-        - name: media
-          emptyDir: {sizeLimit: 1Mi}
+        - name: onedrive
+          hostPath: {path: /var/lib/peach-onedrive, type: Directory}
         - name: proxy-conf
           configMap: {name: peach-proxy}
         - name: proxy-tmp
